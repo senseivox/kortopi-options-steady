@@ -47,6 +47,27 @@ class TestSelection(unittest.TestCase):
         legs = bot.select_legs(sleeve, 48100.0)
         self.assertEqual(legs, [("BTC_USDC-29JAN27-49000-C", 1)])
 
+    def test_spy_qqq_strike_step_five(self):
+        for sleeve, spot in ((bot.SLEEVES[0], 736.0), (bot.SLEEVES[1], 675.0)):
+            for symbol, _sign in bot.select_legs(sleeve, spot):
+                strike = bot.Bot._strike_of(symbol, sleeve[2])
+                self.assertEqual(strike % 5, 0, symbol)
+        self.assertEqual(bot.select_legs(bot.SLEEVES[0], 736.0)[0][0],
+                         "SPY270219C00730000")
+        self.assertEqual(bot.select_legs(bot.SLEEVES[1], 675.0)[1][0],
+                         "QQQ270219C00695000")
+
+    def test_realign_stale_selected_legs(self):
+        b = make_bot()
+        legs = [["SPY270219C00729000", 1], ["SPY270219C00759000", -1]]
+        self.assertEqual(b.realign_selected(bot.SLEEVES[0], legs, {}),
+                         [["SPY270219C00730000", 1], ["SPY270219C00760000", -1]])
+        qlegs = [["QQQ270219C00670000", 1], ["QQQ270219C00697000", -1]]
+        # Leg panjang berposisi tidak digeser, leg pendek 697 -> 695.
+        self.assertEqual(
+            b.realign_selected(bot.SLEEVES[1], qlegs, {"QQQ270219C00670000": 1}),
+            [["QQQ270219C00670000", 1], ["QQQ270219C00695000", -1]])
+
     def test_expiry_not_near(self):
         self.assertGreaterEqual(bot.US_EXPIRY, bot.US_EXPIRY_MIN)
 
@@ -116,6 +137,32 @@ class TestTick(unittest.TestCase):
         b = make_bot(CapTransport())
         b.tick(datetime(2026, 12, 30, 15, 0, tzinfo=timezone.utc))
         self.assertTrue(b.state.data["blocked_buy"])
+
+    def test_unknown_instrument_never_ordered(self):
+        class UnknownSpy(bot.MockTransport):
+            def request(self, method, path, body=None):
+                if path.startswith("/v1/instruments/SPY"):
+                    return 404, {"code": "not_found",
+                                 "details": {"reason": "unknown_symbol"}}
+                return super().request(method, path, body)
+        b = make_bot(UnknownSpy())
+        hb = b.tick(datetime(2026, 12, 30, 15, 0, tzinfo=timezone.utc))
+        self.assertTrue(hb["invalid_instrument"])
+        self.assertTrue(all(s.startswith("SPY") for s in hb["invalid_instrument"]))
+        self.assertFalse([o for o in b.t.orders if o["symbol"].startswith("SPY")])
+        # Order lain tetap jalan dan client id tidak terbuang untuk SPY.
+        self.assertTrue(b.t.orders)
+        self.assertEqual(b.state.data["counter"], len(b.t.orders))
+
+    def test_close_only_blocks_opening_not_closing(self):
+        inst = {"symbol": "SPY270219C00730000", "asset_class": "option",
+                "tradable": True, "close_only": True, "qty_increment": "1"}
+        self.assertFalse(bot.Bot.instrument_valid(
+            inst, "SPY270219C00730000", opening=True))
+        self.assertTrue(bot.Bot.instrument_valid(
+            inst, "SPY270219C00730000", opening=False))
+        self.assertFalse(bot.Bot.instrument_valid(
+            {}, "SPY270219C00730000", opening=False))
 
     def test_flatten_closes_all(self):
         b = make_bot()

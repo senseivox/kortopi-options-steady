@@ -76,7 +76,9 @@ SLEEVES = [
     ("btc_call_long", "deribit", "BTC", "call", 1.02, None, 0.10, 0.20),
     ("eth_put_long", "deribit", "ETH", "put", 1.00, None, 0.5, 1.0),
 ]
-STRIKE_STEP = {"SPY": 1.0, "QQQ": 1.0, "IWM": 1.0, "BTC": 1000.0, "ETH": 50.0}
+# Strike SPY/QQQ di venue hanya kelipatan 5 (729/697 unknown_symbol,
+# 730/695 terdaftar); IWM kelipatan 1 tetap terdaftar.
+STRIKE_STEP = {"SPY": 5.0, "QQQ": 5.0, "IWM": 1.0, "BTC": 1000.0, "ETH": 50.0}
 MULTIPLIER = {"us": 100.0, "deribit": 1.0}
 
 
@@ -317,7 +319,55 @@ class Bot:
 
     def instrument(self, symbol):
         status, resp = self.t.request("GET", f"/v1/instruments/{symbol}")
-        return resp if status == 200 else {}
+        return resp if status == 200 and isinstance(resp, dict) else {}
+
+    @staticmethod
+    def instrument_valid(inst, symbol, opening):
+        """Instrumen wajib terdaftar dan bisa diperdagangkan sebelum order.
+
+        404 unknown_symbol (mis. strike bukan kelipatan langkah venue)
+        menghasilkan inst kosong -> tidak valid, order tidak dikirim dan
+        client_order_id tidak terbuang. close_only hanya boleh untuk
+        order penutup (opening=False).
+        """
+        if not inst or inst.get("symbol") not in (None, symbol):
+            return False
+        if inst.get("asset_class") not in (None, "option"):
+            return False
+        if inst.get("tradable") is False:
+            return False
+        if opening and inst.get("close_only"):
+            return False
+        step = fnum(inst.get("qty_increment"), 0.0)
+        return step > 0
+
+    def realign_selected(self, sleeve, legs, positions):
+        """Perbaiki strike leg tersimpan yang tidak selaras langkah venue.
+
+        Leg tanpa posisi yang strike-nya bukan kelipatan STRIKE_STEP
+        dibulatkan ke kelipatan terdekat (SPY 729->730, 759->760,
+        QQQ 697->695); leg berposisi tidak pernah digeser. Leg pendek
+        tetap di atas leg panjang.
+        """
+        _name, venue, underlying, option_type, _ml, _ms, _q1, _qf = sleeve
+        if venue != "us":
+            return legs
+        step = STRIKE_STEP[underlying]
+        fixed = []
+        for symbol, sign in legs:
+            strike = self._strike_of(symbol, underlying)
+            aligned = abs(strike / step - round(strike / step)) < 1e-9
+            if not aligned and not positions.get(symbol):
+                strike = round(strike / step) * step
+                symbol = occ_symbol(underlying, US_EXPIRY, option_type, strike)
+            fixed.append([symbol, sign])
+        if len(fixed) == 2:
+            long_strike = self._strike_of(fixed[0][0], underlying)
+            short_strike = self._strike_of(fixed[1][0], underlying)
+            if short_strike <= long_strike and not positions.get(fixed[1][0]):
+                fixed[1][0] = occ_symbol(underlying, US_EXPIRY, option_type,
+                                         long_strike + step)
+        return fixed
 
     def place(self, symbol, side, qty, inst=None):
         inst = inst or {}
@@ -436,6 +486,12 @@ class Bot:
                 legs = select_legs(sleeve, spot)
                 self.state.data["selected"][name] = legs
                 self.state.save()
+            else:
+                aligned = self.realign_selected(sleeve, legs, positions)
+                if aligned != [list(x) for x in legs]:
+                    legs = aligned
+                    self.state.data["selected"][name] = legs
+                    self.state.save()
             target_qty = 0.0 if flatten else (qty1 if tranche == 0 else qty_full)
             if half_lock:
                 # Kontrak US bulat: separuh dibulatkan ke bawah (1 spread
@@ -471,6 +527,12 @@ class Bot:
                     continue
                 side = "buy" if delta > 0 else "sell"
                 if side == "buy" and symbol in blocked and not flatten:
+                    continue
+                # Validasi instrumen sebelum order: simbol tak terdaftar
+                # atau tidak tradable tidak pernah dikirim ke venue.
+                opening = abs(desired) > abs(current)
+                if not self.instrument_valid(inst, symbol, opening):
+                    heartbeat.setdefault("invalid_instrument", []).append(symbol)
                     continue
                 st, resp = self.place(symbol, side, abs(delta), inst=inst)
                 if st >= 400:
