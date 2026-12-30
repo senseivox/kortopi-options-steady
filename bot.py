@@ -17,11 +17,16 @@ dengan timeout jelas (urllib IncompleteRead di venue ini). Harga underlying
 dari feed publik tanpa key: Yahoo chart untuk SPY/QQQ/IWM, Deribit index
 untuk BTC/ETH; predicted.gg sendiri tidak menyediakan quote.
 Mode DRY_RUN=1 memakai transport mock dan tidak menyentuh jaringan order.
+
+Perbaikan kecil: angka non-finite (NaN/inf) dari venue/feed ditolak di
+fnum(), iv non-positif di bs_premium() jatuh ke nilai intrinsik, dan
+COMMIT8 live divalidasi tepat 8 heksadesimal sebelum order apa pun.
 """
 import fcntl
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 from datetime import date, datetime, time, timedelta, timezone
@@ -132,7 +137,10 @@ def select_legs(sleeve, spot):
     """Pilih simbol leg dari spot: strike terdekat ke moneyness target.
 
     Mengembalikan [(symbol, side_target_qty_sign)] leg panjang dulu.
+    Spot non-positif/non-finite ditolak keras agar strike tidak ngawur.
     """
+    if not spot or not math.isfinite(float(spot)) or float(spot) <= 0:
+        raise ValueError("spot harus positif dan finite")
     name, venue, underlying, option_type, m_long, m_short, _q1, _qf = sleeve
     step = STRIKE_STEP[underlying]
     strike_long = round(spot * m_long / step) * step
@@ -158,8 +166,9 @@ def bs_premium(spot, strike, days, option_type, iv=0.20):
     Hanya pagar pengaman ukuran order, bukan sinyal: harga fill sebenarnya
     ditentukan quote venue (buy bayar ask, sell terima bid).
     """
-    if spot <= 0 or strike <= 0 or days <= 0:
-        return abs(spot - strike)
+    if spot <= 0 or strike <= 0 or days <= 0 or iv <= 0 \
+            or not (math.isfinite(spot) and math.isfinite(strike)):
+        return abs(spot - strike) if math.isfinite(spot - strike) else 0.0
     t = days / 365.0
     d1 = (math.log(spot / strike) + 0.5 * iv * iv * t) / (iv * math.sqrt(t))
     d2 = d1 - iv * math.sqrt(t)
@@ -259,14 +268,18 @@ class State:
         tmp = self.path + ".tmp"
         with open(tmp, "w") as f:
             json.dump(self.data, f)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, self.path)
 
 
 def fnum(v, default=0.0):
     try:
-        return float(v)
+        out = float(v)
     except (TypeError, ValueError):
         return default
+    # NaN/inf dari feed/venue tidak boleh meracuni cap atau PnL.
+    return out if math.isfinite(out) else default
 
 
 class Bot:
@@ -309,7 +322,7 @@ class Bot:
     def place(self, symbol, side, qty, inst=None):
         inst = inst or {}
         q = round_down_step(abs(qty), inst.get("qty_increment"))
-        if q <= 0:
+        if q <= 0 or not math.isfinite(q):
             return 0, {"code": "below_min_qty"}
         qty_text = f"{q:.8f}".rstrip("0").rstrip(".")
         body = {"symbol": symbol, "asset_class": "option", "side": side,
@@ -358,6 +371,9 @@ class Bot:
             heartbeat["note"] = f"account_http_{status}"
             return heartbeat
         equity = fnum(account.get("equity") or account.get("cash"), 100000.0)
+        if equity <= 0:
+            heartbeat["note"] = "equity_non_positive"
+            return heartbeat
         # Day PnL dari equity awal hari NY pertama kali terlihat tick ini.
         starts = self.state.data["day_start_equity"]
         if today not in starts:
@@ -502,8 +518,8 @@ def main():
         if not api_key:
             print(json.dumps({"error": "PREDICTED_API_KEY belum diatur"}))
             return 2
-        if commit8 == "00000000":
-            print(json.dumps({"error": "COMMIT8 belum diatur"}))
+        if commit8 == "00000000" or not re.fullmatch(r"[0-9a-f]{8}", commit8):
+            print(json.dumps({"error": "COMMIT8 harus 8 heksadesimal dari commit submit"}))
             return 2
         transport = CurlTransport(api_key)
     state = State(os.path.join(STATE_DIR, "state.json"))
